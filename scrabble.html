@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scrabble Tracker</title>
+<style>
+body{font-family:sans-serif;margin:0;background:#1b1b1b;color:#eee}
+.wrap{max-width:560px;margin:auto;padding:8px}
+button,input,select{font-size:16px;padding:10px;border-radius:8px;border:0;margin:2px}
+button{background:#3a7;color:#fff}button.r{background:#c44}button.g{background:#555}
+video{width:100%;border-radius:8px;background:#000}
+#board{display:grid;grid-template-columns:repeat(15,1fr);gap:1px;margin:8px 0}
+.c{aspect-ratio:1;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:3.6vw;background:#2c4;color:#000;position:relative}
+@media(min-width:560px){.c{font-size:20px}}
+.TW{background:#e44}.DW{background:#f9a}.TL{background:#48d}.DL{background:#9cf}
+.t{background:#f0d9a0}.n{outline:2px solid #0f0}
+.pl{display:inline-block;padding:8px 12px;margin:3px;border-radius:8px;background:#333}
+.pl.on{background:#e9a800;color:#000}
+#msg{background:#333;padding:8px;border-radius:8px;margin:6px 0}
+</style></head><body><div class="wrap">
+<h2>Scrabble Tracker</h2>
+<div id="setup">
+ Players: <select id="np"><option>2</option><option>3</option><option>4</option></select>
+ <div id="names"></div>
+ <input id="key" placeholder="API key" type="password" style="width:90%">
+ <input id="url" value="https://api.openai.com/v1/chat/completions" style="width:90%">
+ <input id="model" value="gpt-4o-mini" style="width:90%">
+ <button onclick="start()">Start game</button>
+</div>
+<div id="game" style="display:none">
+ <div id="players"></div>
+ <video id="v" autoplay playsinline muted></video>
+ <div><button onclick="scan()">📷 Scan board</button>
+ <button class="g" onclick="undo()">Undo</button>
+ <button class="g" onclick="skip()">Skip turn</button></div>
+ <div id="msg">Ready.</div>
+ <div id="act"></div>
+ <div id="board"></div>
+</div></div>
+<script>
+const V={A:1,B:3,C:3,D:2,E:1,F:4,G:2,H:4,I:1,J:8,K:5,L:1,M:3,N:1,O:1,P:3,Q:10,R:1,S:1,T:1,U:1,V:4,W:4,X:8,Y:4,Z:10};
+const P={};
+const add=(t,l)=>l.forEach(([r,c])=>P[r+','+c]=t);
+add('TW',[[0,0],[0,7],[0,14],[7,0],[7,14],[14,0],[14,7],[14,14]]);
+add('DW',[[1,1],[2,2],[3,3],[4,4],[10,10],[11,11],[12,12],[13,13],[1,13],[2,12],[3,11],[4,10],[10,4],[11,3],[12,2],[13,1],[7,7]]);
+add('TL',[[1,5],[1,9],[5,1],[5,5],[5,9],[5,13],[9,1],[9,5],[9,9],[9,13],[13,5],[13,9]]);
+add('DL',[[0,3],[0,11],[2,6],[2,8],[3,0],[3,7],[3,14],[6,2],[6,6],[6,8],[6,12],[7,3],[7,11],[8,2],[8,6],[8,8],[8,12],[11,0],[11,7],[11,14],[12,6],[12,8],[14,3],[14,11]]);
+const E=()=>Array.from({length:15},()=>Array(15).fill(''));
+let board=E(),pending=null,players=[],turn=0,hist=[];
+const $=id=>document.getElementById(id);
+function names(){let h='';for(let i=0;i<$('np').value;i++)h+=`<input id="n${i}" placeholder="Player ${i+1}" style="width:45%">`;$('names').innerHTML=h}
+$('np').onchange=names;names();
+$('key').value=localStorage.k||'';
+async function start(){
+ localStorage.k=$('key').value;
+ players=[];for(let i=0;i<$('np').value;i++)players.push({n:$('n'+i).value||'Player '+(i+1),s:0});
+ $('setup').style.display='none';$('game').style.display='block';
+ try{$('v').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}})}catch(e){say('Camera error: '+e.message)}
+ draw();
+}
+function say(t){$('msg').textContent=t}
+function draw(show){
+ $('players').innerHTML=players.map((p,i)=>`<span class="pl ${i==turn?'on':''}">${p.n}: ${p.s}</span>`).join('');
+ const b=show||board;let h='';
+ for(let r=0;r<15;r++)for(let c=0;c<15;c++){
+  const L=b[r][c],pr=P[r+','+c]||'',nw=show&&L&&!board[r][c];
+  h+=`<div class="c ${L?'t':pr} ${nw?'n':''}" onclick="edit(${r},${c})">${L?L.toUpperCase():(r==7&&c==7?'★':pr)}</div>`}
+ $('board').innerHTML=h;
+}
+function edit(r,c){
+ const t=pending||board;
+ const v=prompt('Letter (blank = empty, lowercase = blank tile)',t[r][c]);
+ if(v===null)return;
+ t[r][c]=v.trim().slice(0,1);
+ pending?propose(pending):draw();
+}
+async function scan(){
+ const v=$('v'),cv=document.createElement('canvas');
+ cv.width=v.videoWidth;cv.height=v.videoHeight;cv.getContext('2d').drawImage(v,0,0);
+ const img=cv.toDataURL('image/jpeg',0.85);
+ say('Reading board…');
+ const prompt=`This is a top-down photo of a Scrabble board. Return JSON {"rows":[15 strings of exactly 15 chars]}. Row 1 is the top row as seen. Use '.' for empty squares, the uppercase letter for tiles, lowercase for blank tiles. Existing tiles so far (for reference, may be wrong): ${JSON.stringify(board.map(r=>r.map(x=>x||'.').join('')))}`;
+ try{
+  const res=await fetch($('url').value,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+$('key').value},
+   body:JSON.stringify({model:$('model').value,response_format:{type:'json_object'},
+   messages:[{role:'user',content:[{type:'text',text:prompt},{type:'image_url',image_url:{url:img}}]}]})});
+  const j=await res.json();
+  const rows=JSON.parse(j.choices[0].message.content).rows;
+  const nb=rows.map(r=>[...r.padEnd(15,'.').slice(0,15)].map(x=>x=='.'?'':x));
+  propose(nb);
+ }catch(e){say('Scan failed: '+e.message)}
+}
+function wordAt(b,r,c,dr,dc){
+ while(r-dr>=0&&c-dc>=0&&b[r-dr][c-dc])(r-=dr,c-=dc);
+ const cells=[];
+ while(r<15&&c<15&&b[r][c]){cells.push([r,c]);r+=dr;c+=dc}
+ return cells;
+}
+function scoreWord(b,cells,nw){
+ let s=0,m=1;
+ for(const [r,c] of cells){
+  const L=b[r][c];let v=L===L.toUpperCase()?(V[L]||0):0;
+  if(nw.has(r+','+c)){const p=P[r+','+c];if(p=='DL')v*=2;if(p=='TL')v*=3;if(p=='DW')m*=2;if(p=='TW')m*=3}
+  s+=v}
+ return s*m;
+}
+function propose(nb){
+ pending=nb;draw(nb);
+ const nw=new Set(),list=[];
+ for(let r=0;r<15;r++)for(let c=0;c<15;c++){
+  if(board[r][c]&&nb[r][c]!==board[r][c]){say(`Changed existing tile at row ${r+1}, col ${c+1}. Tap cells to fix.`);act(false);return}
+  if(nb[r][c]&&!board[r][c]){nw.add(r+','+c);list.push([r,c])}}
+ if(!list.length){say('No new tiles detected.');act(false);return}
+ const sameR=list.every(x=>x[0]==list[0][0]),sameC=list.every(x=>x[1]==list[0][1]);
+ if(!sameR&&!sameC){say('New tiles are not in one line. Fix cells.');act(false);return}
+ const [dr,dc]=sameR?[0,1]:[1,0];
+ const [pr,pc]=[dc,dr];
+ const main=wordAt(nb,list[0][0],list[0][1],dr,dc);
+ const inMain=main.filter(([r,c])=>nw.has(r+','+c)).length;
+ if(inMain!=list.length){say('Gaps between new tiles. Fix cells.');act(false);return}
+ let total=0,words=[];
+ if(main.length>1){total+=scoreWord(nb,main,nw);words.push(main.map(([r,c])=>nb[r][c].toUpperCase()).join(''))}
+ for(const [r,c] of list){
+  const w=wordAt(nb,r,c,pr,pc);
+  if(w.length>1){total+=scoreWord(nb,w,nw);words.push(w.map(([r,c])=>nb[r][c].toUpperCase()).join(''))}}
+ if(!words.length){say('No word formed.');act(false);return}
+ if(list.length==7)total+=50;
+ if(board.flat().every(x=>!x)&&!nw.has('7,7')){say('First word must cover the center star.');act(false);return}
+ pending.total=total;
+ say(`${players[turn].n}: ${words.join(', ')} = ${total} pts${list.length==7?' (+50 bingo)':''}`);
+ act(true);
+}
+function act(ok){
+ $('act').innerHTML=(ok?'<button onclick="confirmMove()">✅ Confirm</button>':'')+'<button class="r" onclick="reject()">Reject</button>';
+}
+function confirmMove(){
+ hist.push({board:JSON.stringify(board),turn,s:players.map(p=>p.s)});
+ players[turn].s+=pending.total;
+ board=pending.map(r=>[...r]);pending=null;
+ turn=(turn+1)%players.length;
+ $('act').innerHTML='';say('Next: '+players[turn].n);draw();
+}
+function reject(){pending=null;$('act').innerHTML='';say('Rejected.');draw()}
+function skip(){turn=(turn+1)%players.length;say('Next: '+players[turn].n);draw()}
+function undo(){
+ const h=hist.pop();if(!h)return;
+ board=JSON.parse(h.board);turn=h.turn;players.forEach((p,i)=>p.s=h.s[i]);pending=null;draw();say('Undone.');
+}
+</script></body></html>
